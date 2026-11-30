@@ -2,7 +2,7 @@ extends Node3D
 ## Cat Run — prototype runner.
 ## Everything is built in code so the project opens cleanly on any Godot 4 editor.
 ## Drop your own models into res://assets/ with these names and they replace the placeholders:
-##   cat.glb            player (needs animations: Run, Jump, Slide, Idle)
+##   player.glb         rigged player (Run, Jump, Slide, Idle); without it the dog model in models/ is used
 ##   fish.glb           collectible fish
 ##   obstacle_low.glb   jump-over barrier   (~2m wide, ~1m tall)
 ##   obstacle_high.glb  slide-under bar     (~2m wide, bar from 1.2m up)
@@ -17,6 +17,10 @@ const SEG_LEN := 40.0
 const SEG_COUNT := 6
 const ASSET_DIR := "res://assets/"
 const GRAVITY := 40.0
+const PLAYER_H := 1.05     # dog height in metres
+const TRUCK_W := 2.3
+const RAMP_L := 5.0
+const MOVING_V := 9.0
 const JUMP_V := 13.5
 const SLIDE_TIME := 0.75
 
@@ -32,7 +36,15 @@ var fish_count := 0
 var best := 0
 
 var player: Node3D
-var cat_model: Node3D
+var body: Node3D          # pivot for lean / squash of the player model
+var grounded := true
+var ground_y := 0.0
+var prev_lane := 0
+var stumble_t := 0.0
+var shake := 0.0
+var land_t := 0.0
+var anim_t := 0.0
+var lane_hist: Array = []
 var anim: AnimationPlayer
 var cam: Camera3D
 var lane := 0
@@ -53,8 +65,6 @@ var building_texs: Array = []
 var backdrop: Node3D
 var models := {}          # res://assets/models/*.glb (user's 3D models)
 var model_fit := {}
-var dog: Node3D
-var dog_t := 0.0
 var run_t := 0.0
 
 var lbl_score: Label
@@ -71,7 +81,7 @@ var swiped := false
 func _ready() -> void:
 	rng.randomize()
 	_load_best()
-	for n in ["cat.glb", "fish.glb", "obstacle_low.glb", "obstacle_high.glb", "obstacle_full.glb", "segment.glb"]:
+	for n in ["player.glb", "fish.glb", "obstacle_low.glb", "obstacle_high.glb", "obstacle_full.glb", "segment.glb"]:
 		var p: String = ASSET_DIR + n
 		scenes[n] = load(p) if ResourceLoader.exists(p) else null
 	for t in ["road", "sidewalk", "wall", "sky", "skyline_far", "skyline_near", "barrier_low", "barrier_high", "truck_back", "truck_side", "truck_top"]:
@@ -89,7 +99,6 @@ func _ready() -> void:
 	_setup_camera()
 	for i in SEG_COUNT:
 		_spawn_segment()
-	_setup_dog()
 	_setup_ui()
 	_play("Idle", 0.0)
 
@@ -188,7 +197,11 @@ func _collect_aabb(n: Node, xf: Transform3D, acc: Dictionary) -> void:
 func _place_model(m: String, parent: Node3D, axis: int, size: float, rot_deg := 0.0, front_at_zero := false) -> Dictionary:
 	if models.get(m) == null:
 		return {}
-	var inst: Node3D = models[m].instantiate()
+	return _place_packed(models[m], m, parent, axis, size, rot_deg, front_at_zero)
+
+
+func _place_packed(ps: PackedScene, m: String, parent: Node3D, axis: int, size: float, rot_deg := 0.0, front_at_zero := false) -> Dictionary:
+	var inst: Node3D = ps.instantiate()
 	var key := "%s|%d|%.2f|%.0f" % [m, axis, size, rot_deg]
 	if not model_fit.has(key):
 		var acc := {}
@@ -341,28 +354,30 @@ func _recycle_segments() -> void:
 func _setup_player() -> void:
 	player = Node3D.new()
 	add_child(player)
-	cat_model = _instance("cat.glb")
-	if cat_model:
-		cat_model.rotation_degrees.y = 180.0
-		cat_model.scale = Vector3.ONE * 1.15
-		player.add_child(cat_model)
-		var found := cat_model.find_children("*", "AnimationPlayer", true, false)
+	body = Node3D.new()
+	player.add_child(body)
+	# player model: rigged assets/player.glb if present, else the dog model
+	var ps: PackedScene = scenes.get("player.glb")
+	if ps == null:
+		ps = models.get("dog")
+	if ps:
+		var placed := _place_packed(ps, "player", body, 1, PLAYER_H, 180.0)
+		var found := (placed.node as Node).find_children("*", "AnimationPlayer", true, false)
 		if found.size() > 0:
 			anim = found[0]
 			for n in anim.get_animation_list():
 				if n.ends_with("Run") or n.ends_with("Idle"):
 					anim.get_animation(n).loop_mode = Animation.LOOP_LINEAR
 	else:
-		cat_model = Node3D.new()
-		player.add_child(cat_model)
-		var body := MeshInstance3D.new()
+		var mi := MeshInstance3D.new()
 		var cap := CapsuleMesh.new()
-		cap.radius = 0.4
-		cap.height = 1.6
-		cap.material = _mat(Color(1.0, 0.5, 0.1))
-		body.mesh = cap
-		body.position.y = 0.8
-		cat_model.add_child(body)
+		cap.radius = 0.3
+		cap.height = PLAYER_H
+		cap.material = _mat(Color(0.95, 0.5, 0.15))
+		mi.mesh = cap
+		mi.position.y = PLAYER_H / 2.0
+		body.add_child(mi)
+	body.rotation.y = PI   # faces the camera on the start screen
 
 
 func _anim_name(base: String) -> String:
@@ -389,9 +404,11 @@ func _setup_camera() -> void:
 
 
 func _update_camera(t: float) -> void:
-	var target := Vector3(player.position.x * 0.6, 4.1 + py * 0.35, player.position.z + 6.2)
+	var target := Vector3(player.position.x * 0.6, 2.75 + py * 0.75, player.position.z + 4.9)
 	cam.position = cam.position.lerp(target, t)
-	cam.look_at(Vector3(player.position.x * 0.4, 1.3, player.position.z - 9.0), Vector3.UP)
+	cam.look_at(Vector3(player.position.x * 0.4, 0.8 + py * 0.75, player.position.z - 8.0), Vector3.UP)
+	if shake > 0.0:
+		cam.position += Vector3(rng.randf_range(-1, 1), rng.randf_range(-1, 1), 0) * shake * 0.25
 
 
 # ---------------------------------------------------------------- controls
@@ -433,55 +450,35 @@ func _unhandled_input(e: InputEvent) -> void:
 func _change_lane(dir: int) -> void:
 	if not running:
 		return
-	lane = clampi(lane + dir, -1, 1)
+	var nl := clampi(lane + dir, -1, 1)
+	if nl != lane:
+		prev_lane = lane
+		lane = nl
 
 
 func _jump() -> void:
-	if not running or py > 0.05:
+	if not running or not grounded:
 		return
 	vy = JUMP_V
+	grounded = false
 	slide_t = 0.0
+	body.scale = Vector3(0.85, 1.2, 0.85)   # stretch on take-off
 	_play("Jump", 0.08, 1.15)
 
 
 func _slide() -> void:
 	if not running:
 		return
-	if py > 0.05:
+	if not grounded:
 		vy = -JUMP_V * 1.6   # fast fall, then slide
 	slide_t = SLIDE_TIME
 	_play("Slide", 0.08)
 
 
-func _setup_dog() -> void:
-	dog = Node3D.new()
-	add_child(dog)
-	if not _place_model("dog", dog, 1, 1.5):
-		dog.queue_free()
-		dog = null
-		return
-	dog.position = Vector3(1.15, 0, 0.2)   # waits beside the cat on the start screen, facing the camera
-
-
-func _update_dog(delta: float) -> void:
-	if dog == null:
-		return
-	dog_t += delta
-	var hop := absf(sin(dog_t * 13.0)) * 0.3
-	if running:
-		# chases for a couple of seconds, then falls behind (like the inspector in Subway Surfers)
-		var gap := 2.8 + maxf(0.0, run_t - 2.5) * 7.0
-		dog.visible = gap < 16.0
-		dog.rotation.y = PI
-		dog.rotation.z = sin(dog_t * 13.0) * 0.12
-		dog.position = Vector3(lerpf(dog.position.x, player.position.x + 0.9, clampf(delta * 5.0, 0.0, 1.0)), hop, player.position.z + gap)
-	elif not dead:
-		dog.position.y = absf(sin(dog_t * 3.0)) * 0.08
-
-
 func _start_game() -> void:
 	running = true
 	start_panel.visible = false
+	create_tween().tween_property(body, "rotation:y", 0.0, 0.3)
 	_play("Run", 0.2)
 
 
@@ -496,18 +493,34 @@ func _spawn_row(z: float) -> void:
 	var kinds := []
 	for l in 3:
 		var r := rng.randf()
-		if r < 0.38:
+		if r < 0.36:
 			kinds.append("none")
-		elif r < 0.58:
+		elif r < 0.54:
 			kinds.append("low")
-		elif r < 0.74:
+		elif r < 0.66:
 			kinds.append("high")
-		else:
+		elif r < 0.80:
+			kinds.append("ramp")
+		elif r < 0.92:
 			kinds.append("full")
-	if not kinds.has("none") and kinds.count("full") >= 2:
+		else:
+			kinds.append("moving")
+	# a moving truck needs its lane empty in the rows in front of it
+	for l in 3:
+		if kinds[l] == "moving":
+			for h in lane_hist:
+				if h[l] != "none":
+					kinds[l] = "full"
+	# always leave a way through
+	var blocked := 0
+	for k in kinds:
+		if k == "full" or k == "moving":
+			blocked += 1
+	if blocked == 3 or (blocked == 2 and not kinds.has("none") and not kinds.has("ramp")):
 		kinds[rng.randi_range(0, 2)] = "none"
-	if kinds.count("full") == 3:
-		kinds[1] = "low"
+	lane_hist.push_front(kinds.duplicate())
+	if lane_hist.size() > 3:
+		lane_hist.pop_back()
 	for l in 3:
 		var x := (l - 1) * LANE_W
 		match kinds[l]:
@@ -516,8 +529,8 @@ func _spawn_row(z: float) -> void:
 				_add_fish_arc(x, z)
 			"high":
 				_add_obstacle("high", x, z)
-			"full":
-				_add_obstacle("full", x, z)
+			"full", "ramp", "moving":
+				_add_obstacle(kinds[l], x, z)
 			"none":
 				if rng.randf() < 0.55:
 					_add_fish_line(x, z + 4.0, 6)
@@ -530,13 +543,33 @@ func _add_obstacle(kind: String, x: float, z: float) -> void:
 	var length := 0.5
 	var custom := _instance("obstacle_%s.glb" % kind)
 	var placed := {}
-	if not custom and kind == "low":
+	var top := 0.0
+	var ramp := 0.0
+	var vz := 0.0
+	if kind == "low":
 		placed = _place_model("barrier_low", n, 0, 2.1)
-	elif not custom and kind == "full":
-		placed = _place_model("truck", n, 0, 2.15, 0.0, true)
+	elif kind in ["full", "ramp", "moving"]:
+		# parked trucks show their back (you can climb them from a ramp), moving ones drive at you
+		var rot := 180.0
+		if kind == "moving" or (kind == "full" and rng.randf() < 0.5):
+			rot = 0.0
+		placed = _place_model("truck", n, 0, TRUCK_W, rot, true)
 		if placed:
-			length = (placed.size as Vector3).z
-	if placed:
+			var sz: Vector3 = placed.size
+			length = sz.z
+			top = sz.y * 0.93
+		else:
+			length = 7.0
+			top = 2.8
+			_box(n, Vector3(2.0, 2.8, length), Vector3(0, 1.4, -length / 2.0), Color(0.85, 0.5, 0.12), 0.6)
+		if kind == "ramp":
+			ramp = RAMP_L
+			_build_ramp(n, top)
+			_add_fish_line(x, z - 0.6, int(length / 2.0) + 1, top + 0.55)
+		elif kind == "moving":
+			vz = MOVING_V
+		kind = "truck"
+	if placed or kind == "truck":
 		pass
 	elif custom:
 		n.add_child(custom)
@@ -593,7 +626,46 @@ func _add_obstacle(kind: String, x: float, z: float) -> void:
 						w.rotation_degrees.z = 90
 						w.position = Vector3(wx, 0.38, wz)
 						n.add_child(w)
-	obstacles.append({"node": n, "x": x, "z": z, "len": length, "kind": kind})
+	obstacles.append({"node": n, "x": x, "z": z, "len": length, "kind": kind, "top": top, "ramp": ramp, "vz": vz})
+
+
+func _build_ramp(n: Node3D, top: float) -> void:
+	# wooden ramp from the road up onto the truck roof (towards the player, +Z)
+	var ramp_len := sqrt(RAMP_L * RAMP_L + top * top)
+	var ang := atan2(top, RAMP_L)
+	var pivot := Node3D.new()
+	pivot.position = Vector3(0, top / 2.0, RAMP_L / 2.0)
+	pivot.rotation.x = -ang
+	n.add_child(pivot)
+	_box(pivot, Vector3(TRUCK_W * 0.9, 0.12, ramp_len), Vector3.ZERO, Color(0.62, 0.42, 0.24), 0.9)
+	for k in int(ramp_len / 0.6):
+		_box(pivot, Vector3(TRUCK_W * 0.9, 0.03, 0.08), Vector3(0, 0.07, -ramp_len / 2.0 + 0.3 + k * 0.6), Color(0.42, 0.27, 0.14), 0.9)
+	for sx in [-1.0, 1.0]:
+		_box(pivot, Vector3(0.1, 0.18, ramp_len), Vector3(sx * TRUCK_W * 0.45, 0.06, 0), Color(0.95, 0.75, 0.1), 0.6)
+
+
+func _ground_at(x: float, z: float) -> float:
+	var g := 0.0
+	for o in obstacles:
+		if o.top <= 0.0 or absf(o.x - x) > 1.0:
+			continue
+		if z <= o.z and z >= o.z - o.len:
+			g = maxf(g, o.top)
+		elif o.ramp > 0.0 and z > o.z and z <= o.z + o.ramp:
+			g = maxf(g, o.top * (1.0 - (z - o.z) / o.ramp))
+	return g
+
+
+func _stumble() -> void:
+	shake = 1.0
+	speed = maxf(START_SPEED, speed * 0.85)
+	if stumble_t > 0.0:
+		_die()
+		return
+	stumble_t = 4.0
+	var tw := create_tween()
+	tw.tween_property(body, "rotation:x", 0.5, 0.1)
+	tw.tween_property(body, "rotation:x", 0.0, 0.25)
 
 
 func _make_fish() -> Node3D:
@@ -627,15 +699,15 @@ func _add_fish(x: float, y: float, z: float) -> void:
 	fishes.append({"node": f, "x": x, "z": z, "y": y})
 
 
-func _add_fish_line(x: float, z: float, count: int) -> void:
+func _add_fish_line(x: float, z: float, count: int, y := 0.6) -> void:
 	for i in count:
-		_add_fish(x, 0.7, z - i * 2.0)
+		_add_fish(x, y, z - i * 2.0)
 
 
 func _add_fish_arc(x: float, z: float) -> void:
 	for i in 5:
 		var t := float(i) / 4.0
-		_add_fish(x, 0.8 + sin(t * PI) * 2.0, z + 4.0 - i * 2.0)
+		_add_fish(x, 0.6 + sin(t * PI) * 1.9, z + 4.0 - i * 2.0)
 
 
 # ---------------------------------------------------------------- loop
@@ -644,49 +716,89 @@ func _process(delta: float) -> void:
 		f.node.rotate_y(delta * 3.0)
 	if backdrop and player:
 		backdrop.position = Vector3(player.position.x * 0.3, 0, player.position.z)
-	_update_dog(delta)
+	anim_t += delta
 	if not running:
 		if not dead:
+			body.position.y = absf(sin(anim_t * 3.0)) * 0.05
 			_update_camera(1.0)
 		return
 	run_t += delta
-
 	speed = minf(MAX_SPEED, speed + ACCEL * delta)
 	var step := speed * delta
+	var prev_x := player.position.x
 	player.position.z -= step
 	distance += step
+	stumble_t = maxf(0.0, stumble_t - delta)
+	shake = maxf(0.0, shake - delta * 3.0)
+
+	# moving trucks drive towards the player
+	for o in obstacles:
+		if o.vz > 0.0:
+			o.z += o.vz * delta
+			o.node.position.z = o.z
 
 	# lanes
 	var tx := lane * LANE_W
-	var prev_x := player.position.x
 	player.position.x = lerpf(player.position.x, tx, clampf(delta * 14.0, 0.0, 1.0))
-	cat_model.rotation.z = clampf((player.position.x - prev_x) / maxf(delta, 0.001) * -0.012, -0.35, 0.35)
+	var vx := (player.position.x - prev_x) / maxf(delta, 0.001)
 
-	# jump / slide
-	if py > 0.0 or vy > 0.0:
-		vy -= GRAVITY * delta
+	if _check_hits(prev_x):
+		return
+
+	# vertical: gravity, ramps and truck roofs
+	ground_y = _ground_at(player.position.x, player.position.z)
+	if grounded and ground_y < py - 0.05:
+		grounded = false   # ran off a roof
+	if not grounded:
+		var g := GRAVITY * (0.55 if absf(vy) < 3.5 else 1.0)   # a little hang time at the top
+		vy -= g * delta
 		py += vy * delta
-		if py <= 0.0:
-			py = 0.0
+		if py <= ground_y and vy <= 0.0:
+			py = ground_y
 			vy = 0.0
+			grounded = true
+			land_t = 0.12
 			if slide_t <= 0.0:
 				_play("Run", 0.12)
+	else:
+		py = ground_y
 	if slide_t > 0.0:
 		slide_t -= delta
-		if slide_t <= 0.0 and py <= 0.0:
+		if slide_t <= 0.0 and grounded:
 			_play("Run", 0.15)
 	player.position.y = py
 
+	# body feel: lean into lane changes, squash on landing, procedural run if no animations
+	var target_scale := Vector3.ONE
+	if slide_t > 0.0 and grounded:
+		target_scale = Vector3(1.15, 0.55, 1.15)
+	elif land_t > 0.0:
+		land_t -= delta
+		target_scale = Vector3(1.2, 0.75, 1.2)
+	body.scale = body.scale.lerp(target_scale, clampf(delta * 16.0, 0.0, 1.0))
+	body.rotation.z = lerpf(body.rotation.z, clampf(-vx * 0.03, -0.4, 0.4), clampf(delta * 12.0, 0.0, 1.0))
+	body.rotation.y = lerpf(body.rotation.y, clampf(-vx * 0.02, -0.35, 0.35), clampf(delta * 12.0, 0.0, 1.0))
+	if anim == null:
+		if grounded and slide_t <= 0.0:
+			body.position.y = absf(sin(anim_t * 15.0)) * 0.12
+			body.rotation.x = sin(anim_t * 15.0) * 0.08
+		elif not grounded:
+			body.position.y = 0.0
+			body.rotation.x = lerpf(body.rotation.x, -0.35 * clampf(vy / JUMP_V, -1.0, 1.0), clampf(delta * 10.0, 0.0, 1.0))
+		else:
+			body.position.y = 0.0
+			body.rotation.x = lerpf(body.rotation.x, -0.3, clampf(delta * 12.0, 0.0, 1.0))
+
 	_recycle_segments()
-	backdrop.position = Vector3(player.position.x * 0.3, 0, player.position.z)
 	_spawn_rows()
-	_check_hits()
+	_collect_and_cleanup()
 	_update_camera(clampf(delta * 8.0, 0.0, 1.0))
 	lbl_score.text = "%d m" % int(distance)
 	lbl_fish.text = "FISH  %d" % fish_count
 
 
-func _check_hits() -> void:
+## Returns true if the run ended.
+func _check_hits(prev_x: float) -> bool:
 	var px := player.position.x
 	var pz := player.position.z
 	for o in obstacles:
@@ -694,22 +806,36 @@ func _check_hits() -> void:
 			continue
 		var zmax: float = o.z + 0.3
 		var zmin: float = o.z - o.len - 0.3
-		if pz - 0.3 < zmax and pz + 0.3 > zmin:
-			var hit := false
-			match o.kind:
-				"low":
-					hit = py < 0.95
-				"high":
-					hit = slide_t <= 0.0 or py > 0.5
-				"full":
-					hit = true
-			if hit:
-				_die()
-				return
+		if not (pz - 0.3 < zmax and pz + 0.3 > zmin):
+			continue
+		var hit := false
+		match o.kind:
+			"low":
+				hit = py < 0.85
+			"high":
+				hit = slide_t <= 0.0 or py > 0.5
+			_:
+				hit = py < o.top - 0.4
+		if not hit:
+			continue
+		if absf(o.x - prev_x) > 1.0:
+			# came in from the side: bounce back to the old lane
+			lane = prev_lane
+			player.position.x = prev_x
+			_stumble()
+			return dead
+		_die()
+		return true
+	return false
+
+
+func _collect_and_cleanup() -> void:
+	var px := player.position.x
+	var pz := player.position.z
 	var keep := []
 	for f in fishes:
 		var fn: Node3D = f.node
-		if absf(f.x - px) < 1.0 and absf(f.z - pz) < 1.0 and absf(f.y - (py + 0.8)) < 1.3:
+		if absf(f.x - px) < 1.0 and absf(f.z - pz) < 1.0 and absf(f.y - (py + 0.55)) < 1.1:
 			fish_count += 1
 			fn.queue_free()
 		elif f.z > pz + 12.0:
@@ -732,15 +858,9 @@ func _die() -> void:
 	if anim:
 		anim.pause()
 	var tw := create_tween()
-	tw.tween_property(cat_model, "rotation:x", -1.4, 0.35)
+	shake = 1.2
+	tw.tween_property(body, "rotation:x", 1.3, 0.35)
 	tw.parallel().tween_property(player, "position:z", player.position.z + 1.2, 0.35)
-	if dog:
-		# the dog catches up
-		dog.visible = true
-		dog.rotation = Vector3(0, PI, 0)
-		dog.position = Vector3(player.position.x + 0.9, 0, player.position.z + 9.0)
-		var dt := create_tween()
-		dt.tween_property(dog, "position:z", player.position.z + 2.6, 0.6)
 	var score := int(distance) + fish_count * 10
 	if score > best:
 		best = score
