@@ -21,7 +21,7 @@ for o in objs:
 ctr = (mn + mx) / 2; size = (mx - mn).length
 print("DECIMATED", os.path.basename(src), tris, "->", after, "bounds", tuple(round(v,3) for v in mn), tuple(round(v,3) for v in mx))
 # export (jpeg textures, smaller)
-bpy.ops.export_scene.gltf(filepath=out_glb, export_format="GLB", export_image_format="JPEG", export_jpeg_quality=85, use_selection=False)
+bpy.ops.export_scene.gltf(filepath=out_glb, export_format="GLB", export_image_format="AUTO", use_selection=False)
 # render previews with workbench, texture colours
 sc = bpy.context.scene
 sc.render.engine = "BLENDER_WORKBENCH"

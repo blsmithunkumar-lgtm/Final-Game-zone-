@@ -19,7 +19,7 @@ jobs:
       - name: Decimate + previews
         run: |
           mkdir -p out
-          for spec in barrier_low:4000 building_1:15000 dog:8000 truck:10000; do
+          for spec in barrier_low:30000 building_1:50000 dog:40000 truck:40000; do
             n=${spec%%:*}; t=${spec##*:}
             ./blender/blender -b --factory-startup --python tools/prep_models.py -- raw_models/$n.glb out/$n.glb out/$n $t 2>&1 | grep -E "DECIMATED|Error|error" || true
           done
