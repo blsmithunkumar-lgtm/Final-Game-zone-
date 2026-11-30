@@ -404,9 +404,9 @@ func _setup_camera() -> void:
 
 
 func _update_camera(t: float) -> void:
-	var target := Vector3(player.position.x * 0.6, 2.75 + py * 0.75, player.position.z + 4.9)
+	var target := Vector3(player.position.x * 0.65, 2.25 + py * 0.8, player.position.z + 3.7)
 	cam.position = cam.position.lerp(target, t)
-	cam.look_at(Vector3(player.position.x * 0.4, 0.8 + py * 0.75, player.position.z - 8.0), Vector3.UP)
+	cam.look_at(Vector3(player.position.x * 0.45, 0.85 + py * 0.8, player.position.z - 7.0), Vector3.UP)
 	if shake > 0.0:
 		cam.position += Vector3(rng.randf_range(-1, 1), rng.randf_range(-1, 1), 0) * shake * 0.25
 
@@ -928,12 +928,12 @@ func _setup_ui() -> void:
 	var sv := _vbox(start_panel, 200)
 	_center_label("CAT RUN", 100, sv)
 	lbl_best = _center_label("BEST  %d" % best, 38, sv)
+	_center_label("TAP TO START", 46, sv)
 	var hb := _vbox(start_panel, 0)
 	hb.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
-	hb.offset_top = -420
-	hb.offset_bottom = -120
-	_center_label("TAP TO START", 50, hb)
-	_center_label("Swipe left / right : lane\nSwipe up : jump\nSwipe down : slide", 32, hb)
+	hb.offset_top = -90
+	hb.offset_bottom = -30
+	_center_label("Swipe: left / right = lane    up = jump    down = slide", 24, hb)
 
 	var dim := ColorRect.new()
 	dim.color = Color(0.03, 0.05, 0.12, 0.72)
