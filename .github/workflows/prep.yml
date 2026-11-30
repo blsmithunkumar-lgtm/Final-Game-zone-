@@ -1,0 +1,31 @@
+name: Prep models
+on:
+  push:
+    branches: [catrun-godot]
+    paths: ["raw_models/**", "tools/**"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Blender
+        run: |
+          curl -fsSL -o b.tar.xz https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz
+          tar xf b.tar.xz && mv blender-4.2.3-linux-x64 blender
+          sudo apt-get -qq update && sudo apt-get -qq install -y libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libxkbcommon0 libsm6 > /dev/null
+      - name: Decimate + previews
+        run: |
+          mkdir -p out
+          for spec in barrier_low:4000 building_1:15000 dog:8000 truck:10000; do
+            n=${spec%%:*}; t=${spec##*:}
+            ./blender/blender -b --factory-startup --python tools/prep_models.py -- raw_models/$n.glb out/$n.glb out/$n $t 2>&1 | grep -E "DECIMATED|Error|error" || true
+          done
+          ls -la out
+      - name: Publish to models branch
+        run: |
+          git config user.name ci && git config user.email ci@users.noreply.github.com
+          cp -r out /tmp/out && git checkout --orphan catrun-models && git rm -rfq --cached . && git clean -fdq
+          cp /tmp/out/* . && git add . && git commit -qm models && git push -f origin HEAD:catrun-models
