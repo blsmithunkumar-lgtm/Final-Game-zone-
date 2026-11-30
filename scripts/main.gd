@@ -460,7 +460,7 @@ func _setup_dog() -> void:
 		dog.queue_free()
 		dog = null
 		return
-	dog.position = Vector3(1.5, 0, 1.6)   # waits beside the cat on the start screen, facing the camera
+	dog.position = Vector3(1.15, 0, 0.2)   # waits beside the cat on the start screen, facing the camera
 
 
 func _update_dog(delta: float) -> void:
