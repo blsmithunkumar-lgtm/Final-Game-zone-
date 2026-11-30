@@ -51,6 +51,11 @@ var scenes := {}
 var texs := {}
 var building_texs: Array = []
 var backdrop: Node3D
+var models := {}          # res://assets/models/*.glb (user's 3D models)
+var model_fit := {}
+var dog: Node3D
+var dog_t := 0.0
+var run_t := 0.0
 
 var lbl_score: Label
 var lbl_fish: Label
@@ -76,11 +81,15 @@ func _ready() -> void:
 		var bp: String = TEX_DIR + "buildings/b%02d.png" % i
 		if ResourceLoader.exists(bp):
 			building_texs.append(load(bp))
+	for m in ["barrier_low", "truck", "building_1", "dog"]:
+		var mp: String = ASSET_DIR + "models/" + m + ".glb"
+		models[m] = load(mp) if ResourceLoader.exists(mp) else null
 	_setup_environment()
 	_setup_player()
 	_setup_camera()
 	for i in SEG_COUNT:
 		_spawn_segment()
+	_setup_dog()
 	_setup_ui()
 	_play("Idle", 0.0)
 
@@ -162,6 +171,46 @@ func _instance(name: String) -> Node3D:
 
 
 # ---------------------------------------------------------------- world
+func _collect_aabb(n: Node, xf: Transform3D, acc: Dictionary) -> void:
+	var t := xf
+	if n is Node3D:
+		t = xf * (n as Node3D).transform
+	if n is MeshInstance3D and (n as MeshInstance3D).mesh:
+		var b: AABB = t * (n as MeshInstance3D).mesh.get_aabb()
+		acc["box"] = b if not acc.has("box") else (acc["box"] as AABB).merge(b)
+	for c in n.get_children():
+		_collect_aabb(c, t, acc)
+
+
+## Places one of the user's models, scaled so its size along `axis` (0=x,1=y,2=z) equals `size`,
+## turned by `rot_deg` around Y, standing on y=0, centred on x/z (or with its front at z=0).
+## Returns {node, size: Vector3} or {} if the model is missing.
+func _place_model(m: String, parent: Node3D, axis: int, size: float, rot_deg := 0.0, front_at_zero := false) -> Dictionary:
+	if models.get(m) == null:
+		return {}
+	var inst: Node3D = models[m].instantiate()
+	var key := "%s|%d|%.2f|%.0f" % [m, axis, size, rot_deg]
+	if not model_fit.has(key):
+		var acc := {}
+		var rot := Transform3D(Basis(Vector3.UP, deg_to_rad(rot_deg)), Vector3.ZERO)
+		_collect_aabb(inst, rot * inst.transform.affine_inverse(), acc)
+		var box: AABB = acc.get("box", AABB(Vector3(-0.5, 0, -0.5), Vector3.ONE))
+		var sc: float = size / maxf(box.size[axis], 0.001)
+		model_fit[key] = {"sc": sc, "box": box}
+	var f: Dictionary = model_fit[key]
+	var sc2: float = f.sc
+	var b2: AABB = f.box
+	var ctr := b2.get_center()
+	var off := Vector3(-ctr.x, -b2.position.y, -ctr.z) * sc2
+	if front_at_zero:
+		off.z = -(b2.position.z + b2.size.z) * sc2
+	var holder := Node3D.new()
+	parent.add_child(holder)
+	holder.add_child(inst)
+	inst.transform = Transform3D(Basis(Vector3.UP, deg_to_rad(rot_deg)).scaled(Vector3.ONE * sc2), off) * inst.transform
+	return {"node": holder, "size": b2.size * sc2}
+
+
 func _setup_environment() -> void:
 	var env := Environment.new()
 	env.background_mode = Environment.BG_SKY
@@ -245,7 +294,21 @@ func _build_textured_segment(seg: Node3D) -> void:
 				Vector2(0, 0), Vector2(0, 1), Vector2(rep, 1), Vector2(rep, 0), _tmat("sidewalk", texs.sidewalk), Vector3.UP)
 		# buildings along the outer edge, gaps filled with brick wall
 		var z := -rng.randf_range(0.0, 1.5)
-		while z > -L + 2.0 and building_texs.size() > 0:
+		while z > -L + 2.0 and (building_texs.size() > 0 or models.get("building_1")):
+			if models.get("building_1") and (building_texs.size() == 0 or rng.randf() < 0.4):
+				# 3D shop: its front (model +X) faces the road
+				var bh := 7.0
+				var probe := _place_model("building_1", seg, 1, bh, 0.0 if sd < 0 else 180.0)
+				var bnode: Node3D = probe.node
+				var bs: Vector3 = probe.size
+				if z - bs.z < -L:
+					bnode.queue_free()
+					break
+				bnode.position = Vector3(sd * (rh + SW_W + bs.x / 2.0 - 0.3), 0, z - bs.z / 2.0)
+				z -= bs.z + rng.randf_range(0.3, 1.2)
+				continue
+			if building_texs.size() == 0:
+				break
 			var t: Texture2D = building_texs[rng.randi_range(0, building_texs.size() - 1)]
 			var h := rng.randf_range(6.5, 8.5) * clampf(float(t.get_height()) / float(t.get_width()), 0.85, 1.3) * 0.8
 			var w := h * t.get_width() / t.get_height()
@@ -390,6 +453,32 @@ func _slide() -> void:
 	_play("Slide", 0.08)
 
 
+func _setup_dog() -> void:
+	dog = Node3D.new()
+	add_child(dog)
+	if not _place_model("dog", dog, 1, 1.5):
+		dog.queue_free()
+		dog = null
+		return
+	dog.position = Vector3(1.5, 0, 1.6)   # waits beside the cat on the start screen, facing the camera
+
+
+func _update_dog(delta: float) -> void:
+	if dog == null:
+		return
+	dog_t += delta
+	var hop := absf(sin(dog_t * 13.0)) * 0.3
+	if running:
+		# chases for a couple of seconds, then falls behind (like the inspector in Subway Surfers)
+		var gap := 2.8 + maxf(0.0, run_t - 2.5) * 7.0
+		dog.visible = gap < 16.0
+		dog.rotation.y = PI
+		dog.rotation.z = sin(dog_t * 13.0) * 0.12
+		dog.position = Vector3(lerpf(dog.position.x, player.position.x + 0.9, clampf(delta * 5.0, 0.0, 1.0)), hop, player.position.z + gap)
+	elif not dead:
+		dog.position.y = absf(sin(dog_t * 3.0)) * 0.08
+
+
 func _start_game() -> void:
 	running = true
 	start_panel.visible = false
@@ -440,7 +529,16 @@ func _add_obstacle(kind: String, x: float, z: float) -> void:
 	add_child(n)
 	var length := 0.5
 	var custom := _instance("obstacle_%s.glb" % kind)
-	if custom:
+	var placed := {}
+	if not custom and kind == "low":
+		placed = _place_model("barrier_low", n, 0, 2.1)
+	elif not custom and kind == "full":
+		placed = _place_model("truck", n, 0, 2.15, 0.0, true)
+		if placed:
+			length = (placed.size as Vector3).z
+	if placed:
+		pass
+	elif custom:
 		n.add_child(custom)
 		if kind == "full":
 			length = 7.0
@@ -546,10 +644,12 @@ func _process(delta: float) -> void:
 		f.node.rotate_y(delta * 3.0)
 	if backdrop and player:
 		backdrop.position = Vector3(player.position.x * 0.3, 0, player.position.z)
+	_update_dog(delta)
 	if not running:
 		if not dead:
 			_update_camera(1.0)
 		return
+	run_t += delta
 
 	speed = minf(MAX_SPEED, speed + ACCEL * delta)
 	var step := speed * delta
@@ -634,6 +734,13 @@ func _die() -> void:
 	var tw := create_tween()
 	tw.tween_property(cat_model, "rotation:x", -1.4, 0.35)
 	tw.parallel().tween_property(player, "position:z", player.position.z + 1.2, 0.35)
+	if dog:
+		# the dog catches up
+		dog.visible = true
+		dog.rotation = Vector3(0, PI, 0)
+		dog.position = Vector3(player.position.x + 0.9, 0, player.position.z + 9.0)
+		var dt := create_tween()
+		dt.tween_property(dog, "position:z", player.position.z + 2.6, 0.6)
 	var score := int(distance) + fish_count * 10
 	if score > best:
 		best = score
